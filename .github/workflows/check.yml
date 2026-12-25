@@ -1,0 +1,28 @@
+name: Check installer
+on: { push: { branches: [check-installer] } }
+permissions: { actions: read, contents: read }
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v5
+        with: { name: TheBricklayer-Windows, run-id: 51713827031, github-token: "${{ github.token }}" }
+      - shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Recurse -Filter TheBricklayer-Setup.exe | Select-Object -First 1
+          Get-FileHash $setup.FullName
+          $p = Start-Process $setup.FullName '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru; "installer exit $($p.ExitCode)"; if ($p.ExitCode) { exit 1 }
+          $vst = "C:\Program Files\Common Files\VST3\Umberfield Audio\The Bricklayer.vst3"; $app = "C:\Program Files\Umberfield Audio\The Bricklayer\The Bricklayer.exe"
+          if (!(Test-Path $vst) -or !(Test-Path $app)) { "files missing"; exit 1 }
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip; Expand-Archive pv.zip pv
+          $a = Start-Process $app -PassThru; Start-Sleep 12; if ($a.HasExited) { "app closed by itself: $($a.ExitCode)"; exit 1 }
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp = New-Object System.Drawing.Bitmap $b.Width,$b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0,0,0,0,$bmp.Size); $bmp.Save("$pwd\screen.png"); Stop-Process $a
+          $v = Start-Process pv\pluginval.exe "--strictness-level 8 --validate-in-process --validate `"$vst`"" -Wait -PassThru -NoNewWindow -RedirectStandardOutput pv.log; Get-Content pv.log -Tail 5; "pluginval exit $($v.ExitCode)"; if ($v.ExitCode) { exit 1 }
+          $u = Get-ChildItem "C:\Program Files\Umberfield Audio\The Bricklayer\unins*.exe" | Select-Object -First 1
+          Start-Process $u.FullName '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait; Start-Sleep 5; if (Test-Path $vst) { "uninstall left the plugin"; exit 1 }; "uninstalled cleanly"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with: { name: check, path: "screen.png\npv.log" }
