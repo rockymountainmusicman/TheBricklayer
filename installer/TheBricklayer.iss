@@ -3,7 +3,7 @@
 ;   app           C:\Program Files\Umberfield Audio\The Bricklayer, with a Desktop shortcut you can untick
 ; Versions from before the Umberfield Audio folder are removed first, so no plugin is there twice. Presets and settings are kept.
 #ifndef MyVersion
-  #define MyVersion "0.1.1"
+  #define MyVersion "0.1.2"
 #endif
 #define MyApp "The Bricklayer"
 #define MyVst3 "The Bricklayer.vst3"
