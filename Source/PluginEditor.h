@@ -58,13 +58,24 @@ class WallView final : public juce::Component, public juce::SettableTooltipClien
 public:
     WallView (BricklayerProcessor&, const Fonts&);
     void paint (juce::Graphics&) override;
+    void resized() override;
     void mouseUp (const juce::MouseEvent&) override { processor.resetHighest = true; }
-    void tick();
+    void tick();                         // asks for a redraw only when something on it has changed
     juce::String message (bool& warn) const;
 private:
+    static constexpr float above = 12.0f, below = 30.0f;     // dB shown over and under the ceiling
+    juce::Rectangle<float> wallArea() const { return getLocalBounds().toFloat().withTrimmedBottom (62.0f); }
+    juce::String cutText() const, topText() const;
+
+    // The mortar never changes, so it is drawn once and kept as a picture.
+    struct Mortar final : juce::Component { void paint (juce::Graphics&) override; };
+
     BricklayerProcessor& processor;
     const Fonts& fonts;
+    Mortar mortar;
     float shownCut = 0.0f;
+    juce::uint32 seen = 0, lastPeak = 0; // slices looked at, and the last one with something to draw
+    juce::String shownWords;
 };
 }
 

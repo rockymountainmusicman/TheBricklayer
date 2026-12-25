@@ -56,6 +56,8 @@ private:
     wall::Params readParams() const;
     void process (juce::AudioBuffer<float>&, bool active);
 
+    juce::SpinLock changing;             // held while a new limiter is swapped in
+    bool ready = false;
     wall::Limiter limiter;
     wall::Foreman foreman;
     int sliceLength = 480, sliceAt = 0;

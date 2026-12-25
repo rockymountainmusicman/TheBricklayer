@@ -22,6 +22,13 @@
 #include <cmath>
 #include <cstddef>
 #include <vector>
+#if defined (__SSE2__) || defined (_M_X64) || defined (_M_AMD64)
+ #include <emmintrin.h>
+ #define WALL_SSE 1
+#elif defined (__aarch64__) || defined (_M_ARM64)
+ #include <arm_neon.h>
+ #define WALL_NEON 1
+#endif
 
 namespace wall
 {
@@ -43,6 +50,9 @@ struct Params
 // ----------------------------- true peak -----------------------------------
 // Highest value of the curve around one sample: polyphase windowed sinc at 8x (4x at 176.4 kHz and up) and a parabola
 // through the top three points. The result belongs to the sample `delay` calls ago.
+//
+// Most of the time the music is nowhere near the level that matters, so the work is done in steps: nothing at all while
+// no curve through these samples could get there, then only the point halfway, and the full curve when that comes close.
 class TruePeak
 {
 public:
@@ -52,6 +62,7 @@ public:
     {
         over = fs < 100000.0 ? 8 : 4;
         const double beta = 5.0;
+        most = 1.0;
         for (int p = 1; p < over; ++p)
         {
             double sum = 0.0;
@@ -65,20 +76,32 @@ public:
                 c[(size_t) k] = std::sin (pi * t) / (pi * t) * w;
                 sum += c[(size_t) k];
             }
-            for (int k = 0; k < taps; ++k) coef[(size_t) p][(size_t) k] = (float) (c[(size_t) k] / sum);
+            double all = 0.0;
+            for (int k = 0; k < taps; ++k) { coef[(size_t) p][(size_t) k] = (float) (c[(size_t) k] / sum); all += std::abs (c[(size_t) k] / sum); }
+            most = std::max (most, all * 1.001);
         }
         reset();
     }
 
-    void reset() { hist.fill (0.0f); pos = 0; gapBefore = 0.0; a = b = 0.0; }
+    void reset() { hist.fill (0.0f); pos = 0; gapBefore = 0.0; a = b = 0.0; busy = 0; }
 
-    // returns the peak around x[n - delay]; with interpolate = false only the sample itself
-    double process (double x, bool interpolate)
+    // Returns the peak around x[n - delay]; with interpolate = false only the sample itself. Peaks that stay below
+    // `matters` may come back lower than they are.
+    double process (double x, bool interpolate, double matters)
     {
         pos = pos == 0 ? taps - 1 : pos - 1;
         hist[(size_t) pos] = hist[(size_t) (pos + taps)] = (float) x;
         const float* h = hist.data() + pos;              // h[k] = x[n - k]
         const double here = h[delay];
+
+        if (std::abs (x) * most >= matters) busy = taps + 1;
+        else if (busy > 0) --busy;
+        if (! interpolate || busy == 0) return skip (here);
+
+        const int middle = over / 2;
+        const double half = dot (coef[(size_t) middle].data(), h);
+        const double near = std::max ({ std::abs (half), std::abs (here), std::abs ((double) h[delay + 1]), std::abs ((double) h[delay - 1]), std::abs ((double) h[delay - 2]) });
+        if (near * 1.6 < matters) return skip (here);
 
         // walk along the curve from this sample to the next one
         double gap = 0.0;
@@ -95,29 +118,49 @@ public:
             a = b; b = y;
         };
         visit (here);
-        for (int p = 1; p < over; ++p)
-        {
-            float sum[8] = {};                           // eight at a time, so the compiler can use the wide registers
-            const float* c = coef[(size_t) p].data();
-            for (int k = 0; k < taps; k += 8) for (int j = 0; j < 8; ++j) sum[j] += c[k + j] * h[k + j];
-            visit ((double) (sum[0] + sum[1] + sum[2] + sum[3] + sum[4] + sum[5] + sum[6] + sum[7]));
-        }
+        for (int p = 1; p < over; ++p) visit (p == middle ? half : dot (coef[(size_t) p].data(), h));
         gap = std::max (gap, std::abs (b));
 
         const double peak = std::max ({ std::abs (here), gapBefore, gap });
         gapBefore = gap;
-        return interpolate ? peak : std::abs (here);
+        return peak;
     }
 
 private:
+    double skip (double here) { const double peak = std::max (std::abs (here), gapBefore); a = b = gapBefore = 0.0; return peak; }
+
+    // written out for the processor's wide registers, because not every compiler finds them by itself
+    static double dot (const float* c, const float* h)
+    {
+       #if WALL_SSE
+        __m128 s0 = _mm_setzero_ps(), s1 = s0;
+        for (int k = 0; k < taps; k += 8)
+        {
+            s0 = _mm_add_ps (s0, _mm_mul_ps (_mm_loadu_ps (c + k),     _mm_loadu_ps (h + k)));
+            s1 = _mm_add_ps (s1, _mm_mul_ps (_mm_loadu_ps (c + k + 4), _mm_loadu_ps (h + k + 4)));
+        }
+        alignas (16) float v[4];
+        _mm_store_ps (v, _mm_add_ps (s0, s1));
+        return (double) (v[0] + v[1] + v[2] + v[3]);
+       #elif WALL_NEON
+        float32x4_t s0 = vdupq_n_f32 (0.0f), s1 = s0;
+        for (int k = 0; k < taps; k += 8) { s0 = vfmaq_f32 (s0, vld1q_f32 (c + k), vld1q_f32 (h + k)); s1 = vfmaq_f32 (s1, vld1q_f32 (c + k + 4), vld1q_f32 (h + k + 4)); }
+        return (double) vaddvq_f32 (vaddq_f32 (s0, s1));
+       #else
+        float sum = 0.0f;
+        for (int k = 0; k < taps; ++k) sum += c[k] * h[k];
+        return (double) sum;
+       #endif
+    }
+
     static double bessel (double x)
     {
         double s = 1.0, t = 1.0;
         for (int i = 1; i < 40; ++i) { t *= (x * 0.5 / i) * (x * 0.5 / i); s += t; }
         return s;
     }
-    int over = 8, pos = 0;
-    double gapBefore = 0.0, a = 0.0, b = 0.0;
+    int over = 8, pos = 0, busy = 0;
+    double most = 1.0, gapBefore = 0.0, a = 0.0, b = 0.0;
     std::array<std::array<float, taps>, 8> coef {};
     std::array<float, taps * 2> hist {};
 };
@@ -133,20 +176,24 @@ struct Delay
         if (++w == (int) ring.size()) w = 0;
         return ring[(size_t) w];                           // n calls old
     }
+    // for a ring that is written by hand: the value from n calls ago, n below the length
+    double ago (int n) const { const int i = w - 1 - n; return ring[(size_t) (i < 0 ? i + (int) ring.size() : i)]; }
     std::vector<double> ring; int w = 0;
 };
 
 // lowest of the last n values
 struct SlidingMin
 {
-    void prepare (int length) { n = length; val.assign ((size_t) n + 1, 1.0); at.assign ((size_t) n + 1, 0); head = count = 0; now = 0; }
+    void prepare (int length) { n = length; val.assign ((size_t) n + 1, 1.0); at.assign ((size_t) n + 1, 0); clear(); }
+    void clear() { head = count = 0; now = 0; }
     double process (double x)
     {
         const int size = n + 1;
-        while (count > 0 && val[(size_t) ((head + count - 1) % size)] >= x) --count;
-        const auto i = (size_t) ((head + count) % size);
+        auto wrapped = [size] (int k) { return (size_t) (k >= size ? k - size : k); };
+        while (count > 0 && val[wrapped (head + count - 1)] >= x) --count;
+        const auto i = wrapped (head + count);
         val[i] = x; at[i] = now; ++count;
-        while (now - at[(size_t) head] >= n) { head = (head + 1) % size; --count; }
+        while (now - at[(size_t) head] >= n) { head = head + 1 == size ? 0 : head + 1; --count; }
         ++now;
         return val[(size_t) head];
     }
@@ -157,7 +204,8 @@ struct SlidingMin
 // average of the last n values, summed in whole numbers so it never drifts however long it runs
 struct Average
 {
-    void prepare (int length) { n = length; ring.assign ((size_t) n, one); sum = one * n; w = 0; }
+    void prepare (int length) { n = length; ring.assign ((size_t) n, one); clear(); }
+    void clear() { std::fill (ring.begin(), ring.end(), one); sum = one * n; w = 0; }
     double process (double x)
     {
         const auto v = (long long) (x * (double) one);     // rounds down: never above the true average
@@ -179,8 +227,15 @@ public:
         fs = sampleRate;
         const int second = std::max (1, window / 2), first = std::max (1, window + 1 - second);   // lengths add to window + 1
         hold.prepare (window); a.prepare (first); b.prepare (second);
-        fast = slow = 0.0;
+        fast = slow = 0.0; lastLow = lastGain = 1.0; lastHeld = lastFast = 0.0;
     }
+    // begin again with empty windows, but as far down as another one is now. Only trust the gain a full window later.
+    void startFrom (const GainShape& other)
+    {
+        hold.clear(); a.clear(); b.clear();
+        fast = other.fast; slow = other.slow;
+    }
+    bool isLike (const GainShape& o) const { return std::abs (fast - o.fast) < 1.0e-7 && std::abs (slow - o.slow) < 1.0e-7; }
     // slowShare: how much of the average reduction stays behind while the fast part recovers
     void setRelease (double fastMs, double slowMs, double slowShare)
     {
@@ -188,17 +243,20 @@ public:
     }
     double process (double need)
     {
-        const double low = hold.process (need), held = low < 1.0 ? -linToDb (low) : 0.0;   // dB of reduction wanted, 0 or more
+        const double low = hold.process (need);
+        if (low != lastLow) { lastLow = low; lastHeld = low < 1.0 ? -linToDb (low) : 0.0; }
+        const double held = lastHeld;                                                       // dB of reduction wanted, 0 or more
         slow += (held - slow) * (held > slow ? kSlowUp : kSlowDown);
         const double floorDb = std::max (held, slow * share);
         fast = held >= fast ? held : std::max (held, fast + (floorDb - fast) * kFast);
-        const bool resting = fast < 1.0e-7;
-        if (resting) fast = 0.0;
-        return b.process (a.process (resting ? 1.0 : dbToLin (-fast)));
+        if (fast < 1.0e-7) fast = 0.0;
+        if (fast != lastFast) { lastFast = fast; lastGain = fast > 0.0 ? dbToLin (-fast) : 1.0; }
+        return b.process (a.process (lastGain));
     }
 private:
     double coef (double ms) const { return 1.0 - std::exp (-1000.0 / (std::max (1.0, ms) * fs)); }
     double fs = 48000, fast = 0, slow = 0, kFast = 0.01, kSlowUp = 0.01, kSlowDown = 0.01, share = 0;
+    double lastLow = 1, lastHeld = 0, lastFast = 0, lastGain = 1;      // the slow sums, kept until something moves
     SlidingMin hold; Average a, b;
 };
 
@@ -216,7 +274,8 @@ public:
         for (int c = 0; c < 2; ++c)
         {
             detect1[c].prepare (fs); detect2[c].prepare (fs); detectOut[c].prepare (fs);
-            for (int k = 0; k < numCharacters; ++k) { wait[c][k].prepare (longest - window[k]); wait[c][k].fill (1.0); shape[c][k].prepare (fs, window[k]); }
+            needs[c].prepare (longest); needs[c].fill (1.0);
+            for (int k = 0; k < numCharacters; ++k) shape[c][k].prepare (fs, window[k]);
             shape2[c].prepare (fs, window2);
             shape2[c].setRelease (30.0, 200.0, 0.0);
             delay1[c].prepare (TruePeak::delay + longest - 1);
@@ -232,6 +291,7 @@ public:
 
     void setParams (const Params& q)
     {
+        if (started && same (p, q)) return;
         p = q;
         inTarget = dbToLin (p.inputDb); ceilTarget = dbToLin (p.ceilingDb);
         const double r = p.releaseMs, s = p.autoRelease ? 1.0 : 0.0;
@@ -251,11 +311,11 @@ public:
         inGain += (inTarget - inGain) * glide;
         ceil   += (ceilTarget - ceil) * glide;
         ramp (mixOn, p.active); ramp (mixMatch, p.match); ramp (mixRest, p.hearRest); ramp (mixLink, p.link);
-        for (int k = 0; k < numCharacters; ++k) ramp (mixChar[k], p.character == k);
-        const double charSum = mixChar[0] + mixChar[1] + mixChar[2];
+        changeCharacter();
+        if (twins && (channels != 2 || mixLink < 1.0)) separate();
 
-        inPeak = 0.0; reduction = 0.0; outPeak = 0.0;
-        double need[2] = { 1.0, 1.0 }, held[2], pushed[2];
+        inPeak = 0.0; outPeak = 0.0;
+        double need[2] = { 1.0, 1.0 }, held[2], pushed[2], g = 1.0, g2 = 1.0;
         for (int c = 0; c < channels; ++c)
         {
             if (! std::isfinite (x[c])) x[c] = 0.0;       // a broken plugin upstream must not get through, or stay in the filters
@@ -263,72 +323,115 @@ public:
             pushed[c] = x[c] * inGain;
             inPeak = std::max (inPeak, std::abs (pushed[c]));
             pushed[c] /= ceil;
-            const double pk = detect1[c].process (pushed[c], p.truePeak);
+            const double pk = detect1[c].process (pushed[c], p.truePeak, target);
             need[c] = pk > target ? target / pk : 1.0;
         }
-        if (channels == 2)
-        {
-            const double both = std::min (need[0], need[1]);
-            for (auto& v : need) v += (both - v) * mixLink;
-        }
+        if (channels == 2) tie (need);
         for (int c = 0; c < channels; ++c)
         {
-            // every character runs all the time, and any mix of them is still low enough, so switching never clicks
-            double g = 0.0;
-            for (int k = 0; k < numCharacters; ++k) g += mixChar[k] * shape[c][k].process (wait[c][k].process (need[c]));
-            g /= charSum;
+            needs[c].process (need[c]);
+            if (c == 0 || ! twins)
+            {
+                g = shape[c][playing].process (needs[c].ago (longest - window[playing]));
+                if (coming >= 0) g += (shape[c][coming].process (needs[c].ago (longest - window[coming])) - g) * mixNew;
+            }
             held[c] = delay1[c].process (pushed[c]);
             const double y = held[c] * g;
-            const double pk = detect2[c].process (y, p.truePeak);
+            const double pk = detect2[c].process (y, p.truePeak, target);
             need[c] = pk > target ? target / pk : 1.0;
             held[c] = loud[c].process (held[c]);          // the same moment before any wall, for "hear the rest"
             stage[c] = delay2[c].process (y); first[c] = g;
         }
-        if (channels == 2)
-        {
-            const double both = std::min (need[0], need[1]);
-            for (auto& v : need) v += (both - v) * mixLink;
-        }
+        if (channels == 2) tie (need);
         const double even = 1.0 + (std::min (1.0, 1.0 / inGain) - 1.0) * mixMatch;
         for (int c = 0; c < channels; ++c)
         {
-            const double g2 = shape2[c].process (need[c]);
+            if (c == 0 || ! twins) g2 = shape2[c].process (need[c]);
             double y = std::clamp (stage[c] * g2, -1.0, 1.0);
-            reduction = std::max (reduction, -linToDb (first[c] * g2));
+            lowest = std::min (lowest, first[c] * g2);
             y += (std::clamp (held[c] - y, -1.0, 1.0) - y) * mixRest;
             y *= ceil * even;
             const double through = dry[c].process (x[c]);
             y = through + (y - through) * mixOn;
-            outPeak = std::max (outPeak, detectOut[c].process (y, true));
+            outPeak = std::max (outPeak, detectOut[c].process (y, true, outFloor));
             x[c] = y;
         }
-        reduction *= mixOn;
+        if (++meterAt >= 16)                              // the meter does not need a fresh logarithm for every sample
+        {
+            reduction = lowest < 1.0 ? -linToDb (lowest) * mixOn : 0.0;
+            meterAt = 0; lowest = 1.0;
+        }
+        if (! twins && channels == 2) rejoin();
     }
 
     // for the meters, after each frame
     double getReductionDb() const { return reduction; }
     double getInputPeak() const   { return inPeak; }                  // after the input gain
     double getOutputTruePeak() const { return outPeak; }
+    // the caller already has a peak this high, so lower ones need no exact answer
+    void setOutputFloor (double v) { outFloor = v; }
 
 private:
     void ramp (double& v, bool on) const { v = on ? std::min (1.0, v + step) : std::max (0.0, v - step); }
+    static bool same (const Params& a, const Params& b)
+    {
+        return a.inputDb == b.inputDb && a.ceilingDb == b.ceilingDb && a.releaseMs == b.releaseMs && a.character == b.character && a.active == b.active
+            && a.truePeak == b.truePeak && a.link == b.link && a.autoRelease == b.autoRelease && a.match == b.match && a.hearRest == b.hearRest;
+    }
+    void tie (double* need) const
+    {
+        const double both = std::min (need[0], need[1]);
+        if (mixLink >= 1.0) need[0] = need[1] = both;
+        else for (int c = 0; c < 2; ++c) need[c] += (both - need[c]) * mixLink;
+    }
+
+    // Only the character in use runs. A new one starts from where the old one is, runs along unheard until it has seen a
+    // full window, and is then faded in. Both are low enough by then, and so is any mix of them.
+    void changeCharacter()
+    {
+        if (coming < 0)
+        {
+            if (p.character == playing) return;
+            coming = p.character; mixNew = 0.0; unheard = 2 * window[coming];
+            for (int c = 0; c < 2; ++c) shape[c][coming].startFrom (shape[twins ? 0 : c][playing]);
+        }
+        else if (unheard > 0) --unheard;
+        else if ((mixNew += step) >= 1.0) { playing = coming; coming = -1; }
+    }
+
+    // While linked, both channels get the same gain, so it is worked out once. The second set of gears picks up from the
+    // first when the link is opened, and rests again once the two have become the same.
+    void separate()
+    {
+        for (int k : { playing, coming }) if (k >= 0) shape[1][k] = shape[0][k];
+        shape2[1] = shape2[0];
+        twins = false; linkedFor = 0;
+    }
+    void rejoin()
+    {
+        if (mixLink < 1.0 || coming >= 0) { linkedFor = 0; return; }
+        if (++linkedFor < 2 * longest) return;
+        linkedFor = 0;
+        twins = shape[0][playing].isLike (shape[1][playing]) && shape2[0].isLike (shape2[1]);
+    }
     void snap()
     {
         inGain = inTarget; ceil = ceilTarget;
         mixOn = p.active; mixMatch = p.match; mixRest = p.hearRest; mixLink = p.link;
-        for (int k = 0; k < numCharacters; ++k) mixChar[k] = p.character == k;
+        playing = p.character; coming = -1; twins = p.link;
     }
 
     static constexpr double target = 0.9997;                          // 0.003 dB of air for rounding to 32-bit float
     Params p;
     double fs = 48000, glide = 0.001, step = 0.001;
     double inGain = 1, inTarget = 1, ceil = 0.8912509381337456, ceilTarget = 0.8912509381337456;
-    double mixOn = 1, mixMatch = 0, mixRest = 0, mixLink = 1, mixChar[numCharacters] = { 1, 0, 0 };
-    double stage[2] = {}, first[2] = {}, inPeak = 0, reduction = 0, outPeak = 0;
+    double mixOn = 1, mixMatch = 0, mixRest = 0, mixLink = 1, mixNew = 0;
+    double stage[2] = {}, first[2] = {}, inPeak = 0, reduction = 0, outPeak = 0, outFloor = 0, lowest = 1;
+    int playing = clean, coming = -1, unheard = 0, linkedFor = 0, meterAt = 0;
     int window[numCharacters] = {}, longest = 1, window2 = 1;
-    bool started = false;
+    bool started = false, twins = true;
     TruePeak detect1[2], detect2[2], detectOut[2];
-    Delay wait[2][numCharacters], delay1[2], delay2[2], dry[2], loud[2];
+    Delay needs[2], delay1[2], delay2[2], dry[2], loud[2];
     GainShape shape[2][numCharacters], shape2[2];
 };
 

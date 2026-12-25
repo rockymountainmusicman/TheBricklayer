@@ -1,5 +1,6 @@
 // The wall's promises, measured with an independent, finer true-peak meter (32x, 256 taps per phase).
 #include "WallLimiter.h"
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <random>
@@ -147,6 +148,12 @@ int main()
         auto ask = [&] (double gr) { Foreman f; f.prepare (fs); for (int i = 0; i < 48000 * 8; ++i) f.process (gr, 0.5); return std::make_pair (f.state(), f.comeDownDb()); };
         CHECK (ask (0).first == Foreman::easy, "easy"); CHECK (ask (3).first == Foreman::working, "working");
         CHECK (ask (10).first == Foreman::hot && ask (10).second == 7, "10 dB of limiting: come down 7");
+    }
+    {   // how long ten seconds of loud stereo take
+        Limiter l; l.prepare (fs); Params p; p.inputDb = 6; l.setParams (p); const auto in = make (fs, 10, [&] (int, double t) { const double v = std::exp (-std::fmod (t, 0.5) * 6) * std::sin (tau * 110 * t) + 0.2 * std::sin (tau * 3000 * t); return std::array<double, 2> { v, 0.8 * v }; });
+        const auto start = std::chrono::steady_clock::now(); double top = 0;
+        for (auto f : in) { l.setOutputFloor (top); l.processFrame (f.data(), 2); top = std::max (top, l.getOutputTruePeak()); }
+        std::printf ("processor load: %.2f%% of one core (highest out %.2f dB)\n", std::chrono::duration<double> (std::chrono::steady_clock::now() - start).count() * 10.0, linToDb (top));
     }
     std::printf (fails ? "%d FAILURES\n" : "All tests passed\n", fails);
     return fails ? 1 : 0;

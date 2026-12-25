@@ -63,13 +63,20 @@ wall::Params BricklayerProcessor::readParams() const
 
 void BricklayerProcessor::prepareToPlay (double sampleRate, int)
 {
-    limiter = {};
-    limiter.setParams (readParams());
-    limiter.prepare (sampleRate);
-    foreman.prepare (sampleRate);
-    setLatencySamples (limiter.getLatency());
-    sliceLength = juce::jmax (1, juce::roundToInt (sampleRate * 0.01));
-    sliceAt = 0; sliceIn = sliceCut = highest = 0.0;
+    // Built aside and swapped in: some hosts still have a block running while the audio settings change.
+    wall::Limiter fresh;
+    fresh.setParams (readParams());
+    fresh.prepare (sampleRate);
+    const int latency = fresh.getLatency();
+    {
+        const juce::SpinLock::ScopedLockType wait (changing);
+        std::swap (limiter, fresh);
+        foreman.prepare (sampleRate);
+        sliceLength = juce::jmax (1, juce::roundToInt (sampleRate * 0.01));
+        sliceAt = 0; sliceIn = sliceCut = highest = 0.0;
+        ready = true;
+    }
+    setLatencySamples (latency);
 }
 
 void BricklayerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)         { process (buffer, true); }
@@ -80,6 +87,8 @@ void BricklayerProcessor::process (juce::AudioBuffer<float>& buffer, bool active
     juce::ScopedNoDenormals noDenormals;
     const int numCh = juce::jmin (buffer.getNumChannels(), 2);
     if (numCh == 0) return;
+    const juce::SpinLock::ScopedTryLockType turn (changing);
+    if (! turn.isLocked() || ! ready) { buffer.clear(); return; }
 
     // mono in, stereo out: feed the same signal to both channels
     if (getTotalNumInputChannels() == 1 && numCh == 2)
@@ -96,6 +105,7 @@ void BricklayerProcessor::process (juce::AudioBuffer<float>& buffer, bool active
     for (int i = 0; i < buffer.getNumSamples(); ++i)
     {
         double frame[2] = { (double) data[0][i], (double) data[1][i] };
+        limiter.setOutputFloor (highest);
         limiter.processFrame (frame, numCh);
         for (int c = 0; c < numCh; ++c) data[c][i] = (float) frame[c];
 

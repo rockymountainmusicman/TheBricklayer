@@ -2,6 +2,7 @@
 #include "PluginEditor.h"
 #include <cstdio>
 #include <random>
+#include <thread>
 
 static int fails = 0;
 #define CHECK(c, m) do { if (! (c)) { std::printf ("FAIL: %s\n", juce::String (m).toRawUTF8()); ++fails; } } while (0)
@@ -53,6 +54,14 @@ int main (int argc, char** argv)
         juce::AudioProcessor::BusesLayout l; l.inputBuses.add (juce::AudioChannelSet::mono()); l.outputBuses.add (juce::AudioChannelSet::stereo());
         BricklayerProcessor w; CHECK (w.setBusesLayout (l), "mono into stereo"); w.prepareToPlay (96000, 512); CHECK (feed (w, 2, 96000, 1, 4) <= 0.8913f, "mono into stereo holds");
     }
+    {   // the audio settings change while a block is still running, as some hosts do
+        BricklayerProcessor p; p.setPlayConfigDetails (2, 2, 48000, 512); p.prepareToPlay (48000, 512);
+        std::atomic<bool> stop { false };
+        std::thread audio ([&] { juce::MidiBuffer midi; juce::AudioBuffer<float> b (2, 64); while (! stop) { for (int c = 0; c < 2; ++c) for (int i = 0; i < 64; ++i) b.setSample (c, i, 0.9f); p.processBlock (b, midi); } });
+        for (int i = 0; i < 400; ++i) p.prepareToPlay (i % 2 == 0 ? 44100 : 96000, 64 << (i % 5));
+        stop = true; audio.join();
+        p.prepareToPlay (48000, 512); CHECK (feed (p, 2, 48000, 1, 4) <= 0.8913f, "still holds after the settings changed under it");
+    }
     {   // the host's bypass keeps the delay
         BricklayerProcessor p; p.setPlayConfigDetails (2, 2, 48000, 4096); set (p, "active", 0); p.prepareToPlay (48000, 4096);
         juce::AudioBuffer<float> b (2, 4096); b.clear(); b.setSample (0, 10, 1.5f); juce::MidiBuffer midi; p.processBlockBypassed (b, midi);
@@ -76,6 +85,16 @@ int main (int argc, char** argv)
         CHECK (p.foremanState.load() == wall::Foreman::working, "the foreman is content at 4 dB");
         set (p, "input", 18); set (p, "character", 2); set (p, "ceiling", -0.3f); feed (p, 2, 48000, 8, 1); shot ("hot", 1.6f);
         CHECK (p.foremanState.load() == wall::Foreman::hot, "and complains at 18 dB");
+        {   // what one redraw of the moving part costs, at normal size and at 150 percent
+            for (float scale : { 1.0f, 1.5f })
+            {
+                const juce::Rectangle<int> wallArea (212, 148, 476, 272);
+                ed->createComponentSnapshot (wallArea, true, scale);
+                const double t = juce::Time::getMillisecondCounterHiRes();
+                for (int i = 0; i < 100; ++i) ed->createComponentSnapshot (wallArea, true, scale);
+                std::printf ("redrawing the wall at %.1fx: %.2f ms\n", scale, (juce::Time::getMillisecondCounterHiRes() - t) / 100.0);
+            }
+        }
         ed->setSize (600, 373); set (p, "character", 1); shot ("small", 1.0f);
     }
     std::printf (fails ? "%d FAILURES\n" : "All plugin tests passed\n", fails);

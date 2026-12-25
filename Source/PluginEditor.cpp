@@ -192,13 +192,43 @@ WallView::WallView (BricklayerProcessor& p, const Fonts& f) : processor (p), fon
 {
     setOpaque (true);
     setTooltip ("Dark: what comes out. Grey: how high it was before the wall. Bricks light up where a peak went over. Click to reset Highest");
+    mortar.setInterceptsMouseClicks (false, false);
+    mortar.setBufferedToImage (true);
+    addAndMakeVisible (mortar);
+}
+
+void WallView::resized()
+{
+    const auto r = wallArea();
+    mortar.setBounds (0, 0, getWidth(), juce::roundToInt (r.getHeight() * above / (above + below)) + 3);
 }
 
 void WallView::tick()
 {
     const float now = processor.reductionDb.load();
     shownCut += (now - shownCut) * (now > shownCut ? 0.7f : 0.12f);
-    repaint();
+
+    // the picture moves only while there is a peak somewhere on it
+    constexpr auto size = (juce::uint32) BricklayerProcessor::historySize;
+    const auto count = processor.historyCount.load (std::memory_order_acquire);
+    const bool moved = count != seen;
+    if (count - seen > size) seen = count - size;
+    for (; seen != count; ++seen)
+        if (processor.historyIn[seen % size].load (std::memory_order_relaxed) > -below) lastPeak = seen + 1;
+    bool warn = false;
+    const auto words = message (warn) + cutText() + topText() + juce::String (processor.apvts.getRawParameterValue ("ceiling")->load(), 1);
+    if ((moved && lastPeak != 0 && count - lastPeak <= (juce::uint32) getWidth()) || words != shownWords)
+    {
+        shownWords = words;
+        repaint();
+    }
+}
+
+juce::String WallView::cutText() const { return "Taking off " + juce::String (juce::jmax (0.0f, shownCut), 1) + " dB"; }
+juce::String WallView::topText() const
+{
+    const float top = processor.highestOutDb.load();
+    return "Highest out " + (top < -99.0f ? juce::String ("--") : juce::String (top, 1) + " dBTP");
 }
 
 juce::String WallView::message (bool& warn) const
@@ -219,9 +249,7 @@ juce::String WallView::message (bool& warn) const
 void WallView::paint (juce::Graphics& g)
 {
     g.fillAll (ink);
-    auto r = getLocalBounds().toFloat();
-    const auto words = r.removeFromBottom (62.0f);
-    constexpr float above = 12.0f, below = 30.0f;                 // dB shown over and under the ceiling
+    const auto r = wallArea(), words = getLocalBounds().toFloat().withTop (r.getBottom());
     const float perDb = r.getHeight() / (above + below), line = r.getY() + above * perDb;
 
     g.setColour (cream); g.fillRect (r.withTop (line));
@@ -229,42 +257,38 @@ void WallView::paint (juce::Graphics& g)
     g.setColour (ink.withAlpha (0.25f));
     for (float down : { 10.0f, 20.0f }) g.fillRect (r.getX(), line + down * perDb, r.getWidth(), 1.0f);
 
-    // the peaks, newest on the right, one column for each 10 ms
+    // the peaks, newest on the right, one step for each 10 ms: three outlines, each filled in one go
     const auto count = processor.historyCount.load (std::memory_order_acquire);
-    const int columns = juce::jmin ((int) r.getWidth(), BricklayerProcessor::historySize - 8);
-    juce::RectangleList<float> before, after, hit;
-    before.ensureStorageAllocated (columns); after.ensureStorageAllocated (columns); hit.ensureStorageAllocated (columns);
-    for (int i = 0; i < columns && (juce::uint32) i < count; ++i)
+    const int columns = (int) juce::jmin ((juce::uint32) r.getWidth(), (juce::uint32) BricklayerProcessor::historySize - 8, count);
+    juce::Path before, after, hit;
+    // draws steps from right to left; neighbours of the same height become one step, and gaps close the outline
+    struct Steps
+    {
+        juce::Path& path; const float base; float height = 0.0f;
+        void to (float x, float h)
+        {
+            if (juce::approximatelyEqual (h, height)) return;
+            if (height > 0.0f) path.lineTo (x, base - height); else path.startNewSubPath (x, base);
+            path.lineTo (x, base - juce::jmax (0.0f, h));
+            if (h <= 0.0f) path.closeSubPath();
+            height = h;
+        }
+    };
+    Steps grey { before, r.getBottom() }, dark { after, r.getBottom() }, glow { hit, line };
+    const float full = r.getBottom() - line;
+    for (int i = 0; i < columns; ++i)
     {
         const auto k = (size_t) ((count - 1 - (juce::uint32) i) % (juce::uint32) BricklayerProcessor::historySize);
-        const float in = processor.historyIn[k].load (std::memory_order_relaxed), x = r.getRight() - 1.0f - (float) i;
+        const float in = processor.historyIn[k].load (std::memory_order_relaxed), x = r.getRight() - (float) i;
         const float out = juce::jmin (0.0f, in - processor.historyCut[k].load (std::memory_order_relaxed));
-        if (in > -below)
-        {
-            const float top = line - juce::jmin (0.0f, in) * perDb, h = juce::jlimit (0.0f, above, in) * perDb;
-            before.addWithoutMerging ({ x, top, 1.0f, r.getBottom() - top });
-            if (h > 0.0f) hit.addWithoutMerging ({ x, line - h, 1.0f, h });
-        }
-        if (out > -below) { const float top = line - out * perDb; after.addWithoutMerging ({ x, top, 1.0f, r.getBottom() - top }); }
+        grey.to (x, juce::jmax (0.0f, full + juce::jmin (0.0f, in) * perDb));
+        dark.to (x, juce::jmax (0.0f, full + out * perDb));
+        glow.to (x, juce::jlimit (0.0f, above, in) * perDb);
     }
-    g.setColour (fog.darker (0.12f)); g.fillRectList (before);
-    g.setColour (ink);                g.fillRectList (after);
-    g.setColour (light);              g.fillRectList (hit);
-
-    // the mortar and the shading go over the light, so the bricks themselves seem to glow
-    constexpr int courses = 4; const float h = (line - r.getY()) / (float) courses, w = 44.0f;
-    for (int c = 0; c < courses; ++c)
-    {
-        const float y = r.getY() + h * (float) c;
-        g.setColour (ink); g.fillRect (r.getX(), y - 1.0f, r.getWidth(), 2.2f);
-        for (float x = r.getX() - (c % 2 == 0 ? 0.0f : w * 0.5f); x < r.getRight(); x += w)
-        {
-            g.setColour (ink); g.fillRect (x - 1.1f, y, 2.2f, h);
-            g.setColour (ink.withAlpha (0.5f));
-            for (int q = 0; q < 3; ++q) cutLine (g, { x + w * (0.45f + 0.12f * (float) q), y + h - 3.0f - 3.0f * (float) q }, { x + w - 4.0f, y + h - 3.0f - 3.0f * (float) q }, 1.3f);
-        }
-    }
-    g.setColour (ink); g.fillRect (r.getX(), line - 2.0f, r.getWidth(), 4.0f);
+    for (auto* s : { &grey, &dark, &glow }) s->to (r.getRight() - (float) columns, 0.0f);
+    g.setColour (fog.darker (0.12f)); g.fillPath (before);
+    g.setColour (ink);                g.fillPath (after);
+    g.setColour (light);              g.fillPath (hit);
 
     // the levels, on little paper labels so they can be read over the peaks
     const float ceiling = processor.apvts.getRawParameterValue ("ceiling")->load();
@@ -285,9 +309,27 @@ void WallView::paint (juce::Graphics& g)
     g.setColour (warn ? ink : paper); g.setFont (Fonts::of (fonts.title, 19.0f));
     g.drawText (says, lineOne, juce::Justification::centred, false);
     g.setFont (Fonts::of (fonts.label, 17.0f));
-    g.drawText ("Taking off " + juce::String (juce::jmax (0.0f, shownCut), 1) + " dB", lineTwo, juce::Justification::centredLeft, false);
-    const float top = processor.highestOutDb.load();
-    g.drawText ("Highest out " + (top < -99.0f ? juce::String ("--") : juce::String (top, 1) + " dBTP"), lineTwo, juce::Justification::centredRight, false);
+    g.drawText (cutText(), lineTwo, juce::Justification::centredLeft, false);
+    g.drawText (topText(), lineTwo, juce::Justification::centredRight, false);
+}
+
+// the mortar and the shading go over the light, so the bricks themselves seem to glow
+void WallView::Mortar::paint (juce::Graphics& g)
+{
+    constexpr int courses = 4;
+    const float right = (float) getWidth(), line = static_cast<WallView*> (getParentComponent())->wallArea().getHeight() * above / (above + below), h = line / (float) courses, w = 44.0f;
+    for (int c = 0; c < courses; ++c)
+    {
+        const float y = h * (float) c;
+        g.setColour (ink); g.fillRect (0.0f, y - 1.0f, right, 2.2f);
+        for (float x = c % 2 == 0 ? 0.0f : w * -0.5f; x < right; x += w)
+        {
+            g.setColour (ink); g.fillRect (x - 1.1f, y, 2.2f, h);
+            g.setColour (ink.withAlpha (0.5f));
+            for (int q = 0; q < 3; ++q) cutLine (g, { x + w * (0.45f + 0.12f * (float) q), y + h - 3.0f - 3.0f * (float) q }, { x + w - 4.0f, y + h - 3.0f - 3.0f * (float) q }, 1.3f);
+        }
+    }
+    g.setColour (ink); g.fillRect (0.0f, line - 2.0f, right, 4.0f);
 }
 }
 
