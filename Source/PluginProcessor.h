@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include "dsp/WallLimiter.h"
+#include "bookends/Bookends.h"
 
 class BricklayerProcessor : public juce::AudioProcessor
 {
@@ -35,6 +36,7 @@ public:
     void setStateInformation (const void*, int) override;
 
     juce::AudioProcessorValueTreeState apvts;
+    umberfield::Bookends bookends { *this, apvts, umberfield::Bookends::Place::inFront };   // the pedal's booster and Fetzer Valve, ahead of the limiter so its ceiling holds
 
     // factory presets (applied by the editor)
     int getNumPresets() const;

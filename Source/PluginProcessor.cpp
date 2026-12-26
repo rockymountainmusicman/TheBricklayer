@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "bookends/BookendsStrip.h"
 
 using APF = juce::AudioParameterFloat;
 using APC = juce::AudioParameterChoice;
@@ -29,7 +30,7 @@ BricklayerProcessor::BricklayerProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "STATE", createLayout())
+      apvts (*this, nullptr, "STATE", umberfield::Bookends::with (createLayout()))
 {
     for (auto& v : historyIn)  v.store (-100.0f);
     for (auto& v : historyCut) v.store (0.0f);
@@ -63,6 +64,7 @@ wall::Params BricklayerProcessor::readParams() const
 
 void BricklayerProcessor::prepareToPlay (double sampleRate, int)
 {
+    bookends.prepare (sampleRate);
     // Built aside and swapped in: some hosts still have a block running while the audio settings change.
     wall::Limiter fresh;
     fresh.setParams (readParams());
@@ -79,7 +81,7 @@ void BricklayerProcessor::prepareToPlay (double sampleRate, int)
     setLatencySamples (latency);
 }
 
-void BricklayerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)         { process (buffer, true); }
+void BricklayerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)         { const auto bookended = bookends.around (buffer); process (buffer, true); }
 void BricklayerProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) { process (buffer, false); }
 
 void BricklayerProcessor::process (juce::AudioBuffer<float>& buffer, bool active)
@@ -157,7 +159,7 @@ void BricklayerProcessor::applyPreset (int index)
     set ("autorelease", t.autoRelease ? 1.0f : 0.0f); set ("truepeak", 1.0f); set ("link", 1.0f); set ("rest", 0.0f);
 }
 
-juce::AudioProcessorEditor* BricklayerProcessor::createEditor() { return new BricklayerEditor (*this); }
+juce::AudioProcessorEditor* BricklayerProcessor::createEditor() { return umberfield::withBookends (new BricklayerEditor (*this), apvts); }
 
 void BricklayerProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
@@ -167,6 +169,7 @@ void BricklayerProcessor::getStateInformation (juce::MemoryBlock& dest)
 
 void BricklayerProcessor::setStateInformation (const void* data, int size)
 {
+    bookends.off();   // songs from before Bookends open without it
     if (auto xml = getXmlFromBinary (data, size))
         if (xml->hasTagName (apvts.state.getType()))
         {
